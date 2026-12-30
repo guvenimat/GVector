@@ -1,5 +1,26 @@
 # CHANGELOG
 
+## v0.1.1 — 2026-12-30
+
+A correctness release. Every item has a test that fails on v0.1.0
+(`tests/regression.rs`); rationale in `DECISIONS.md` #70–#75.
+
+- **Search returned too few results — down to zero — after deleting the
+  neighbourhood of the query** (#70).
+- **Deadlock** between filtered search, `len_shared`, the writer and the
+  background workers; and acknowledged records briefly missing from searches
+  while a buffer was being sealed (#71).
+- **Records updated during a merge became undeletable** and disappeared from
+  filtered search (#72).
+- **Writes acknowledged after a failed checkpoint were lost on restart** (#73).
+- A WAL write failure now closes the log until the next checkpoint instead of
+  acknowledging writes that replay would discard; a failed commit just before a
+  checkpoint is no longer reported as success (#74).
+- One request with a huge `k` could abort the server; wrong-dimension queries
+  returned meaningless results with 200. Both are now 400 (#75).
+
+On-disk format unchanged.
+
 ## v0.1.0 — 2026-08-19
 
 First release. A vector search engine written from scratch; no off-the-shelf

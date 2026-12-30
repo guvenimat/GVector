@@ -12,10 +12,12 @@ pub mod segmented;
 use crate::types::{SearchResult, VectorId};
 use thiserror::Error;
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum IndexError {
     #[error("dimension mismatch: index expects {expected}, got {got}")]
     DimensionMismatch { expected: usize, got: usize },
+    #[error("vector contains a non-finite value (NaN or infinity)")]
+    NonFinite,
     #[error("id already exists: {0:?}")]
     DuplicateId(VectorId),
     #[error("id not found: {0:?}")]

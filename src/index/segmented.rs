@@ -18,9 +18,14 @@
 //!   buffer write lock is as short as an O(1) append. The expensive work — HNSW
 //!   construction (sealing) — is done holding NO lock at all; only appending the
 //!   result to the list is locked.
-//! - Sealing order: the segment is appended FIRST, the buffer is drained after.
-//!   In between, a reader can see the same id from two sources; because merging
-//!   deduplicates by id this is safe (a duplicate was preferred over a loss).
+//! - Data only ever moves FORWARD: buffer → sealing → segments, and each move is
+//!   atomic (both ends are write-locked). Readers therefore visit the sources in
+//!   that same direction: a record that moves mid-search is seen twice (the
+//!   merge deduplicates by id), never zero times. Reading in the opposite
+//!   direction loses it (DECISIONS #71).
+//! - Lock order when more than one is held: segments → buffer → sealing →
+//!   tombstones (DECISIONS #71, superseding #54). A search never holds the
+//!   buffer lock while taking another one.
 //!
 //! The single-writer assumption: `insert`/`delete` take `&mut self` (that is
 //! the VectorIndex contract anyway). Readers can search from any thread via
@@ -75,6 +80,28 @@ struct Segment {
     /// segmentlerde None (bir sonraki checkpoint yazar).
     stored: RwLock<Option<StoredFile>>,
 }
+
+impl Segment {
+    /// Top-k LIVE records of this segment.
+    ///
+    /// Tombstones must be excluded DURING traversal. Filtering them out of the
+    /// k best afterwards returns fewer than k — down to zero — as soon as the
+    /// neighbourhood of the query has been deleted (#70). A tombstoned node
+    /// still serves as a bridge; it just never occupies a result slot.
+    fn search_live(&self, query: &[f32], k: usize, ef: usize) -> Vec<SearchResult> {
+        let tombs = self.tombstones.read().expect("kilit");
+        if tombs.is_empty() {
+            return self.index.search_with_ef(query, k, ef);
+        }
+        self.index
+            .search_filtered_with_ef(query, k, ef, &|id| !tombs.contains(&id))
+    }
+}
+
+/// Upper bound on `k`: far above any real result size, low enough that the
+/// planner's `factor * k` arithmetic cannot overflow. (Allocations are bounded
+/// by the record count, not by `k`.)
+const MAX_K: usize = u32::MAX as usize;
 
 pub struct SegmentedIndex {
     dim: usize,
@@ -595,6 +622,11 @@ impl SegmentedIndex {
                 got: vector.len(),
             });
         }
+        // NaN/∞ would poison every distance it takes part in; reject it here,
+        // before the WAL, so it can never become durable.
+        if vector.iter().any(|x| !x.is_finite()) {
+            return Err(IndexError::NonFinite);
+        }
         if self.buffer.read().expect("kilit").contains(id) {
             return Err(IndexError::DuplicateId(id));
         }
@@ -611,6 +643,23 @@ impl SegmentedIndex {
             if seg.index.contains(id) && !seg.tombstones.read().expect("kilit").contains(&id) {
                 return Err(IndexError::DuplicateId(id));
             }
+        }
+        Ok(())
+    }
+
+    /// Validates a query vector (dimension, finiteness). The search methods
+    /// return a plain `Vec` and assume a valid query: SIMD distances zip the two
+    /// slices, so a wrong dimension silently yields meaningless distances.
+    /// Callers that take queries from outside (the HTTP layer) must check first.
+    pub fn validate_query(&self, query: &[f32]) -> Result<(), IndexError> {
+        if query.len() != self.dim {
+            return Err(IndexError::DimensionMismatch {
+                expected: self.dim,
+                got: query.len(),
+            });
+        }
+        if query.iter().any(|x| !x.is_finite()) {
+            return Err(IndexError::NonFinite);
         }
         Ok(())
     }
@@ -773,14 +822,6 @@ impl SegmentedIndex {
             query
         };
         let meta = self.metadata.read().expect("kilit");
-        let buffer = self.buffer.read().expect("kilit");
-        let segments: Vec<Arc<Segment>> = self
-            .segments
-            .read()
-            .expect("kilit")
-            .iter()
-            .cloned()
-            .collect();
         // Cost notes (the first version was ~4x a brute-force scan):
         // - For a single-Eq filter the posting list is ALREADY the exact match
         //   set: the per-id metadata map lookup is skipped.
@@ -790,7 +831,7 @@ impl SegmentedIndex {
         //   bulunan id bir daha denenmez.
         // - A top-k heap: O(est·log k), rather than sorting the whole list.
         let mut heap: std::collections::BinaryHeap<SearchResult> =
-            std::collections::BinaryHeap::with_capacity(k + 1);
+            std::collections::BinaryHeap::with_capacity(k.min(candidates.len()) + 1);
         let push = |id: VectorId, d: f32, heap: &mut std::collections::BinaryHeap<SearchResult>| {
             let cand = SearchResult::new(id, d);
             if heap.len() < k {
@@ -811,47 +852,50 @@ impl SegmentedIndex {
         } else {
             candidates.to_vec()
         };
-        // Newest source to oldest: the live copy is always in the newest place
-        // (sil→yeniden-ekle zinciri buffer'a, oradan daha yeni segmente gider).
-        remaining.retain(|&id| {
-            if let Some(v) = buffer.vector_of(id) {
-                push(id, self.metric.distance(query, v), &mut heap);
-                false
-            } else {
-                true
-            }
-        });
-        // 9a-2: the buffers being sealed (newest to oldest)
-        for sl in self.sealing_snapshot().iter().rev() {
-            if remaining.is_empty() {
-                break;
-            }
-            let tombs = sl.tombstones.read().expect("kilit");
+        // Sources in the direction data moves (buffer → sealing → segments), each
+        // snapshot taken only after the previous source has been read, so a
+        // record that moves meanwhile is still found (#71). The buffer lock is
+        // released before the next one is taken.
+        {
+            let buffer = self.buffer.read().expect("kilit");
             remaining.retain(|&id| {
-                if let Some(v) = sl.data.vector_of(id) {
-                    if !tombs.contains(&id) {
-                        push(id, self.metric.distance(query, v), &mut heap);
-                    }
+                if let Some(v) = buffer.vector_of(id) {
+                    push(id, self.metric.distance(query, v), &mut heap);
                     false
                 } else {
                     true
                 }
             });
         }
+        // A tombstoned copy does NOT end the search for an id: a merge appends its
+        // output at the end of the list, so a shadowed old copy can sit in a
+        // "newer" position than the live one (#72).
+        // 9a-2: the buffers being sealed (newest to oldest)
+        for sl in self.sealing_snapshot().iter().rev() {
+            if remaining.is_empty() {
+                break;
+            }
+            let tombs = sl.tombstones.read().expect("kilit");
+            remaining.retain(|&id| match sl.data.vector_of(id) {
+                Some(v) if !tombs.contains(&id) => {
+                    push(id, self.metric.distance(query, v), &mut heap);
+                    false
+                }
+                _ => true,
+            });
+        }
+        let segments = self.segments_snapshot();
         for seg in segments.iter().rev() {
             if remaining.is_empty() {
                 break;
             }
             let tombs = seg.tombstones.read().expect("kilit");
-            remaining.retain(|&id| {
-                if let Some(v) = seg.index.vector_of(id) {
-                    if !tombs.contains(&id) {
-                        push(id, self.metric.distance(query, v), &mut heap);
-                    }
-                    false // found in this segment (live or shadowed) — search ends
-                } else {
-                    true
+            remaining.retain(|&id| match seg.index.vector_of(id) {
+                Some(v) if !tombs.contains(&id) => {
+                    push(id, self.metric.distance(query, v), &mut heap);
+                    false
                 }
+                _ => true,
             });
         }
         let mut out = heap.into_vec();
@@ -875,6 +919,7 @@ impl SegmentedIndex {
         if filter.must.is_empty() {
             return self.search_shared(query, k);
         }
+        let k = k.min(MAX_K);
         if k == 0 {
             return Vec::new();
         }
@@ -904,29 +949,22 @@ impl SegmentedIndex {
                 {
                     let meta = self.metadata.read().expect("kilit");
                     let allow = |id: VectorId| filter.matches_id(&meta, id);
-                    let segments: Vec<Arc<Segment>> = self
-                        .segments
-                        .read()
-                        .expect("kilit")
-                        .iter()
-                        .cloned()
-                        .collect();
-                    for seg in &segments {
-                        let tombs = seg.tombstones.read().expect("kilit");
-                        let res = seg.index.search_with_ef(query, ef_over, ef_over);
-                        all.extend(
-                            res.into_iter()
-                                .filter(|r| !tombs.contains(&r.id) && allow(r.id)),
-                        );
-                    }
-                    // 9a-2: the buffers being sealed
+                    // buffer → sealing → segments (#71)
+                    all.extend(
+                        self.buffer
+                            .read()
+                            .expect("kilit")
+                            .search_filtered(query, k, &allow),
+                    );
                     for sl in self.sealing_snapshot() {
                         let tombs = sl.tombstones.read().expect("kilit");
                         let allow_live = |id: VectorId| !tombs.contains(&id) && allow(id);
                         all.extend(sl.data.search_filtered(query, k, &allow_live));
                     }
-                    let buffer = self.buffer.read().expect("kilit");
-                    all.extend(buffer.search_filtered(query, k, &allow));
+                    for seg in &self.segments_snapshot() {
+                        let res = seg.search_live(query, ef_over, ef_over);
+                        all.extend(res.into_iter().filter(|r| allow(r.id)));
+                    }
                 } // the locks drop — the fallback scan_candidates re-acquires them
                 all.sort();
                 let mut seen = HashSet::with_capacity(all.len());
@@ -958,33 +996,28 @@ impl SegmentedIndex {
             Arm::Legacy => {
                 let meta = self.metadata.read().expect("kilit");
                 let allow = |id: VectorId| filter.matches_id(&meta, id);
-                let segments: Vec<Arc<Segment>> = self
-                    .segments
-                    .read()
-                    .expect("kilit")
-                    .iter()
-                    .cloned()
-                    .collect();
                 let mut all: Vec<SearchResult> = Vec::new();
-                for seg in &segments {
+                // buffer → sealing → segments (#71)
+                all.extend(
+                    self.buffer
+                        .read()
+                        .expect("kilit")
+                        .search_filtered(query, k, &allow),
+                );
+                for sl in self.sealing_snapshot() {
+                    let tombs = sl.tombstones.read().expect("kilit");
+                    let allow_live = |id: VectorId| !tombs.contains(&id) && allow(id);
+                    all.extend(sl.data.search_filtered(query, k, &allow_live));
+                }
+                for seg in &self.segments_snapshot() {
                     let tombs = seg.tombstones.read().expect("kilit");
                     let allow_live = |id: VectorId| !tombs.contains(&id) && allow(id);
-                    let want = k + tombs.len().min(k);
                     all.extend(seg.index.search_filtered_with_ef(
                         query,
-                        want,
-                        self.ef_search.max(want),
+                        k,
+                        self.ef_search.max(k),
                         &allow_live,
                     ));
-                }
-                {
-                    for sl in self.sealing_snapshot() {
-                        let tombs = sl.tombstones.read().expect("kilit");
-                        let allow_live = |id: VectorId| !tombs.contains(&id) && allow(id);
-                        all.extend(sl.data.search_filtered(query, k, &allow_live));
-                    }
-                    let buffer = self.buffer.read().expect("kilit");
-                    all.extend(buffer.search_filtered(query, k, &allow));
                 }
                 all.sort();
                 let mut seen = HashSet::with_capacity(all.len());
@@ -1018,9 +1051,10 @@ impl SegmentedIndex {
     /// check all walk the three sources (DECISIONS #50).
     fn seal(&self) {
         let t_seal = std::time::Instant::now();
-        // 1. Atomic swap: take the buffer, put an empty one in its place. Under
-        //    the single-writer contract no other insert can happen meanwhile.
-        let sealed_data = {
+        // Swap the buffer for an empty one AND publish the old one to `sealing`
+        // while still holding the buffer lock. Releasing it in between would
+        // leave the data in neither place for an instant (#71).
+        {
             let mut buffer = self.buffer.write().expect("kilit");
             if buffer.is_empty() {
                 return;
@@ -1032,25 +1066,18 @@ impl SegmentedIndex {
                 self.metric,
                 prealloc_records(self.seal_threshold.load(Ordering::Relaxed), self.dim),
             );
-            std::mem::replace(&mut *buffer, fresh)
-        };
-        let sealing = Arc::new(Sealing {
-            data: sealed_data,
-            tombstones: RwLock::new(HashSet::new()),
-        });
-        // 2. Publish: search will now walk this source too, so the data is never
-        //    invisible
-        //    olmuyor.
-        self.sealing
-            .write()
-            .expect("kilit")
-            .push(Arc::clone(&sealing));
+            let data = std::mem::replace(&mut *buffer, fresh);
+            self.sealing.write().expect("kilit").push(Arc::new(Sealing {
+                data,
+                tombstones: RwLock::new(HashSet::new()),
+            }));
+        }
         self.last_seal_us
             .store(t_seal.elapsed().as_micros() as u64, Ordering::Relaxed);
 
-        // 3. A SINGLE worker drains the queue (#53). No new thread is spawned
-        //    here: unbounded spawning was what left 35 concurrent sealings none
-        //    of which could finish (#52).
+        // A SINGLE worker drains the queue (#53). No new thread is spawned
+        // here: unbounded spawning was what left 35 concurrent sealings none of
+        // which could finish (#52).
         self.seal_context().spawn_if_needed();
     }
 
@@ -1120,6 +1147,16 @@ impl SegmentedIndex {
     /// A snapshot list of the buffers currently being sealed (9a-2).
     fn sealing_snapshot(&self) -> Vec<Arc<Sealing>> {
         self.sealing
+            .read()
+            .expect("kilit")
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// A snapshot of the segment list; the lock is held only for the Arc clones.
+    fn segments_snapshot(&self) -> Vec<Arc<Segment>> {
+        self.segments
             .read()
             .expect("kilit")
             .iter()
@@ -1305,7 +1342,11 @@ impl SegmentedIndex {
         if res.is_ok() {
             // Posting lists contain only live ids: read the record's keys before
             // dropping its metadata, and remove it from those lists.
-            if let Some(meta) = self.metadata.write().expect("kilit").remove(id) {
+            // On its own line so the metadata guard drops here: as an `if let`
+            // scrutinee it would live through the body, nested with the
+            // posting and numeric locks (the #54 trap).
+            let removed = self.metadata.write().expect("kilit").remove(id);
+            if let Some(meta) = removed {
                 let mut postings = self.postings.write().expect("kilit");
                 for (key, value) in &meta {
                     if let Some(list) = postings.get_mut(&(key.clone(), value.key())) {
@@ -1343,30 +1384,21 @@ impl SegmentedIndex {
         {
             let sealing = self.sealing.read().expect("kilit");
             for sl in sealing.iter().rev() {
-                if sl.data.contains(id) {
-                    let mut tombs = sl.tombstones.write().expect("kilit");
-                    return if tombs.insert(id) {
-                        Ok(())
-                    } else {
-                        Err(IndexError::NotFound(id))
-                    };
+                // `insert` is false if this copy was already shadowed: keep
+                // looking, the live one is elsewhere.
+                if sl.data.contains(id) && sl.tombstones.write().expect("kilit").insert(id) {
+                    return Ok(());
                 }
             }
         }
-        // Then the segments (in a re-insertion chain the live copy is the newest
-        // one; since re-insertions go to the buffer, at most one live copy can
-        // exist across the segments).
+        // Then the segments. At most one LIVE copy exists, but its position says
+        // nothing: a merge appends its output (possibly carrying tombstones for
+        // ids re-inserted meanwhile) after newer segments. So an already
+        // tombstoned copy means "keep looking", not "not found" (#72).
         let segments = self.segments.read().expect("kilit");
         for seg in segments.iter().rev() {
-            if seg.index.contains(id) {
-                let mut tombs = seg.tombstones.write().expect("kilit");
-                if tombs.insert(id) {
-                    return Ok(());
-                }
-                // zaten tombstone'luysa daha eski segmentlere bakmaya gerek yok:
-                // if there were a live copy it would have been removed when this
-                // tombstone was written
-                return Err(IndexError::NotFound(id));
+            if seg.index.contains(id) && seg.tombstones.write().expect("kilit").insert(id) {
+                return Ok(());
             }
         }
         Err(IndexError::NotFound(id))
@@ -1382,46 +1414,27 @@ impl SegmentedIndex {
     /// The ef-parameterized form of `search_shared` (for parameter sweeps and
     /// measurements; it does not affect the graph, only the query width).
     pub fn search_shared_with_ef(&self, query: &[f32], k: usize, ef: usize) -> Vec<SearchResult> {
+        let k = k.min(MAX_K);
         if k == 0 {
             return Vec::new();
         }
-        let segments: Vec<Arc<Segment>> = self
-            .segments
-            .read()
-            .expect("kilit")
-            .iter()
-            .cloned()
-            .collect();
-
-        let mut all: Vec<SearchResult> = Vec::new();
-        for seg in &segments {
-            let tombs = seg.tombstones.read().expect("kilit");
-            // Ask for extra candidates since tombstones can eliminate results;
-            // even if the tombstone count exceeds k, ef already sets the upper
-            // bound.
-            let want = k + tombs.len().min(k);
-            let res = seg.index.search_with_ef(query, want, ef.max(want));
-            all.extend(res.into_iter().filter(|r| !tombs.contains(&r.id)));
-        }
-        // 9a-2: the buffers being sealed are walked too — otherwise that data
-        // would be INVISIBLE for the duration of the sealing.
+        // buffer → sealing → segments: the direction data moves (#71).
+        let mut all = self.buffer.read().expect("kilit").search(query, k);
         for sealing in self.sealing_snapshot() {
             let tombs = sealing.tombstones.read().expect("kilit");
-            all.extend(
+            all.extend(if tombs.is_empty() {
+                sealing.data.search(query, k)
+            } else {
                 sealing
                     .data
-                    .search(query, k + tombs.len().min(k))
-                    .into_iter()
-                    .filter(|r| !tombs.contains(&r.id)),
-            );
+                    .search_filtered(query, k, &|id| !tombs.contains(&id))
+            });
         }
-        {
-            let buffer = self.buffer.read().expect("kilit");
-            all.extend(buffer.search(query, k));
+        for seg in &self.segments_snapshot() {
+            all.extend(seg.search_live(query, k, ef));
         }
-        // Deduplicate by id (for the duplicates that exist during the sealing
-        // window): copies of the same id hold the same vector, so it does not
-        // matter which one survives.
+        // Deduplicate by id: a record that moved between two sources during this
+        // search is seen twice, and both copies hold the same vector.
         all.sort();
         let mut seen = HashSet::with_capacity(all.len());
         all.retain(|r| seen.insert(r.id));
@@ -1429,21 +1442,22 @@ impl SegmentedIndex {
         all
     }
 
+    /// Number of live records. All three sources are locked at once (in the
+    /// global order segments → buffer → sealing) so that a record in transit is
+    /// counted exactly once.
     pub fn len_shared(&self) -> usize {
         let segments = self.segments.read().expect("kilit");
+        let buffer = self.buffer.read().expect("kilit");
+        let sealing = self.sealing.read().expect("kilit");
         let seg_live: usize = segments
             .iter()
             .map(|s| s.index.len() - s.tombstones.read().expect("kilit").len())
             .sum();
-        // 9a-2: the buffers being sealed carry live records too.
-        let sealing_live: usize = self
-            .sealing
-            .read()
-            .expect("kilit")
+        let sealing_live: usize = sealing
             .iter()
             .map(|s| s.data.len() - s.tombstones.read().expect("kilit").len())
             .sum();
-        seg_live + sealing_live + self.buffer.read().expect("kilit").len()
+        seg_live + sealing_live + buffer.len()
     }
 
     // ---- Persistence: the cold path (phase 7a) ----
@@ -1497,13 +1511,7 @@ impl SegmentedIndex {
         self.wait_for_background();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
-        let segments: Vec<Arc<Segment>> = self
-            .segments
-            .read()
-            .expect("kilit")
-            .iter()
-            .cloned()
-            .collect();
+        let segments = self.segments_snapshot();
         let mut refs = Vec::with_capacity(segments.len());
         for (i, seg) in segments.iter().enumerate() {
             let existing = seg.stored.read().expect("kilit").clone();
@@ -1553,21 +1561,19 @@ impl SegmentedIndex {
         };
 
         // WAL rotation: because the buffer was sealed, ALL records of the old
-        // WAL now live in segments. The new (empty) file is opened BEFORE the
-        // manifest is written; the manifest points at the new name and GC deletes
-        // the old one. On an interruption the old manifest still points at the
-        // old WAL — consistent.
-        let wal_file = {
-            let mut guard = self.wal.write().expect("kilit");
-            match guard.as_ref() {
-                Some(old) => {
-                    let policy = old.policy();
-                    let name = Manifest::wal_file_name(generation);
-                    *guard = Some(Wal::open_append(dir.join(&name), policy)?);
-                    Some(name)
-                }
-                None => None,
+        // WAL now live in segments. The new (empty) file is created BEFORE the
+        // manifest is written, but it only becomes the ACTIVE log after the
+        // manifest that names it is on disk. If the manifest write fails, writes
+        // keep going to the log the old manifest points at; activating the new
+        // one first would lose every later acknowledged write (#73).
+        let policy = self.wal.read().expect("kilit").as_ref().map(|w| w.policy());
+        let (new_wal, wal_file) = match policy {
+            Some(policy) => {
+                let name = Manifest::wal_file_name(generation);
+                let wal = Wal::create_empty(dir.join(&name), policy)?;
+                (Some(wal), Some(name))
             }
+            None => (None, None),
         };
 
         let now = storage::now_unix_secs();
@@ -1585,6 +1591,9 @@ impl SegmentedIndex {
             created_unix_secs: now,
         };
         manifest.write(&dir)?;
+        if new_wal.is_some() {
+            *self.wal.write().expect("kilit") = new_wal;
+        }
         storage::gc_unreferenced(&dir, &manifest)?;
         self.last_checkpoint.store(now, Ordering::Relaxed);
         Ok(generation)
@@ -2848,6 +2857,58 @@ mod tests {
         let (est, cands) = idx.estimate(&f).unwrap();
         assert_eq!(est, 10);
         assert_eq!(cands.len(), 10);
+    }
+
+    /// #74: after a WAL failure no write may be acknowledged (it would sit behind
+    /// a torn record and be discarded on replay) until a checkpoint rotates the
+    /// log — and then everything must be durable again.
+    #[test]
+    fn failed_wal_refuses_writes_until_checkpoint() {
+        let dir = storage::temp_dir("wal-failed");
+        let vecs = random_vectors(4, 8, 42);
+        let open = || {
+            SegmentedIndex::open_durable(
+                dir.clone(),
+                8,
+                Metric::L2,
+                HnswParams::default(),
+                100,
+                SyncPolicy::PerOp,
+            )
+            .unwrap()
+        };
+        let idx = open();
+        idx.insert_shared(VectorId(0), &vecs[0]).unwrap();
+        idx.wal.write().unwrap().as_mut().unwrap().fail_for_test();
+        assert!(matches!(
+            idx.insert_shared(VectorId(1), &vecs[1]),
+            Err(IndexError::Storage(_))
+        ));
+        assert!(matches!(idx.commit_wal(), Err(IndexError::Storage(_))));
+        assert_eq!(idx.len_shared(), 1, "a refused write reached memory");
+        idx.checkpoint().unwrap();
+        idx.insert_shared(VectorId(2), &vecs[2]).unwrap();
+        drop(idx);
+        assert_eq!(open().len_shared(), 2);
+    }
+
+    /// #75: malformed vectors are refused before they reach the WAL.
+    #[test]
+    fn non_finite_and_wrong_dimension_vectors_are_rejected() {
+        let idx = SegmentedIndex::new(2, Metric::L2, HnswParams::default(), 100);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                idx.insert_shared(VectorId(0), &[0.0, bad]),
+                Err(IndexError::NonFinite)
+            );
+            assert_eq!(idx.validate_query(&[bad, 0.0]), Err(IndexError::NonFinite));
+        }
+        assert!(matches!(
+            idx.validate_query(&[0.0; 3]),
+            Err(IndexError::DimensionMismatch { .. })
+        ));
+        assert_eq!(idx.validate_query(&[0.0; 2]), Ok(()));
+        assert!(idx.is_empty());
     }
 
     /// Stress test: many readers + a single writer. While the writer inserts and

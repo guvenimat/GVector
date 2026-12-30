@@ -86,7 +86,7 @@ impl BruteForceIndex {
         k: usize,
         range: std::ops::Range<usize>,
     ) -> BinaryHeap<SearchResult> {
-        let mut heap = BinaryHeap::with_capacity(k + 1);
+        let mut heap = BinaryHeap::with_capacity(k.min(range.len()) + 1);
         for slot in range {
             let d = self.metric.distance(query, self.vector_at(slot));
             let cand = SearchResult::new(self.ids[slot], d);

@@ -62,6 +62,16 @@ memory reduction.
 
 ## Known limits (it works, but this is how it works)
 
+- **Searching gets slower as tombstones accumulate** (v0.1.1, #70). Tombstones
+  are now excluded during traversal, so the search walks further to find k live
+  records: about +25% p50 at 20% deleted and +70% at 50%. Correct results were
+  chosen over a constant-time short answer. Merging removes the cost.
+- **A write answered with 500 may still be visible until restart.** If the fsync
+  at the end of a batch fails, the record is already in memory; it is not
+  acknowledged, but it is not rolled back either, and the next checkpoint makes
+  it durable. Treat a 500 as "unknown", not as "not written".
+- **After a WAL failure the server is read-only until `POST /checkpoint`** (#74).
+
 - **Segment accumulation — the one dimension of the system that still grows
   without bound.** Sealing produces a segment about every 25 s; merging
   removes one about every 54 s. Under sustained heavy write load the segment

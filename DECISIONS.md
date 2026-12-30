@@ -1,5 +1,64 @@
 # Architectural Decisions
 
+## v0.1.1 — defects found in a post-closing review (DECISIONS) — 2026-12-30
+
+What they have in common: speed and recall had been measured exhaustively, but
+always on data that was inserted and never touched again. Delete, update and
+failure paths had tests, yet none asked "how many results came back?".
+
+### 70. Tombstones are excluded DURING traversal, not afterwards
+`search_shared` asked each segment for `k + min(tombstones, k)` results and then
+dropped the tombstoned ones. Once the 2k records nearest to the query were
+deleted, nothing was left: 20 deletions out of 5,000 turned a k=10 search into 0
+results. Segments with tombstones now use the in-traversal filter (#26), where a
+dead node is a bridge but never takes a result slot. #28 rejected that mechanism
+for clustered *metadata* filters because of latency; for tombstones it is kept
+because the alternative is a wrong answer, and merging bounds the cost
+(BENCHMARKS). Segments without tombstones keep the old fast path.
+
+### 71. Lock order and read order — two different rules (supersedes #54)
+**Lock order, when more than one is held: segments → buffer → sealing →
+tombstones.** #54 was documented but not obeyed: `scan_candidates` held `buffer`
+while asking for `segments`, and `len_shared` did the opposite. Two read locks
+look harmless, but `std::sync::RwLock` blocks new readers once a writer waits, so
+with an insert and a finishing sealing in the queue all four wait on each other.
+
+**Read order: buffer → sealing → segments, the direction data moves.** Searches
+read the other way round, so a buffer that became a segment between the two reads
+was in neither (up to 119 acknowledged records missing at a seal size of 40).
+`seal()` also left a gap between emptying the buffer and publishing it; it now
+publishes under the buffer lock. A search never holds the buffer lock while
+taking another one, so the two rules do not collide.
+
+### 72. A segment's position says nothing about which copy is live
+Delete and the scan arm walked segments newest-first and stopped at the first
+copy of an id, live or not. But a merge appends its output LAST, possibly with
+tombstones carried over by diff-replay (#47) for ids that were re-inserted and
+sealed meanwhile. The live copy was then behind a dead one: delete answered
+NotFound and filtered search skipped the record. The rule is now "a tombstoned
+copy means keep looking"; at most one live copy exists, so order is irrelevant.
+
+### 73. The new WAL becomes active only after the manifest that names it
+The checkpoint used to switch to the new log and then write the manifest. If that
+write failed, later writes went to a log no manifest referenced — acknowledged,
+fsynced, and gone after a restart. The file is still created first; only the
+switch moved. A leftover log from a failed attempt is truncated before reuse.
+
+### 74. A failed WAL accepts nothing more until a checkpoint
+A failed append can leave a torn record, and replay stops at the first
+inconsistency (#37), so everything appended after it would be acknowledged and
+then discarded. The log now refuses writes after any write or fsync error;
+a checkpoint rotates it and recovers. In the server, the commit before a
+checkpoint had its error ignored — it now shares the normal reply path — and
+storage errors are 500 rather than 400.
+
+### 75. Input is validated at the boundary; `k` never sizes an allocation
+`BinaryHeap::with_capacity(k + 1)` let one request abort the process. Heaps are
+now sized by the record count, and HTTP caps `k` at 10,000. `validate_query`
+rejects wrong dimensions and non-finite values; the library search methods still
+return a plain `Vec`, so external callers must use it. A panic inside a search is
+now a 500 instead of an empty 200.
+
 ## Phase 9c — metadata memory compaction (DECISIONS) — 2026-08-19
 
 ### 64. Posting lists: `HashSet<VectorId>` → sorted `Vec<VectorId>`

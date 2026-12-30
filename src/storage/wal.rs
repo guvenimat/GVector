@@ -111,6 +111,11 @@ pub struct Wal {
     /// Are there records written since the last fsync (not yet durable)?
     dirty: bool,
     last_sync: Instant,
+    /// A write or fsync failed. The file may end in a torn record, and replay
+    /// stops at the first inconsistency — anything appended after it would be
+    /// acknowledged and then discarded on restart. So the log refuses all
+    /// further writes until a checkpoint rotates it (#74).
+    failed: bool,
 }
 
 impl Wal {
@@ -126,7 +131,37 @@ impl Wal {
             records: 0,
             dirty: false,
             last_sync: Instant::now(),
+            failed: false,
         })
+    }
+
+    /// Creates an EMPTY log for rotation. A leftover file of the same name (from
+    /// a checkpoint that failed before its manifest was written) is truncated:
+    /// no manifest ever referenced it.
+    pub fn create_empty(path: PathBuf, policy: SyncPolicy) -> Result<Wal, StorageError> {
+        File::create(&path)?.sync_all()?;
+        Self::open_append(path, policy)
+    }
+
+    /// Runs a log operation; a failure closes the log for good (see `failed`).
+    fn guarded(
+        &mut self,
+        op: impl FnOnce(&mut Self) -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        if self.failed {
+            return Err(StorageError::Io(std::io::Error::other(
+                "WAL closed after an earlier write failure; run a checkpoint to recover",
+            )));
+        }
+        let res = op(self);
+        self.failed = res.is_err();
+        res
+    }
+
+    /// Simulates a disk failure (tests only).
+    #[cfg(test)]
+    pub(crate) fn fail_for_test(&mut self) {
+        self.failed = true;
     }
 
     pub fn path(&self) -> &Path {
@@ -158,19 +193,23 @@ impl Wal {
                 "record exceeds the size limit",
             )));
         }
-        let crc = crate::storage::crc32(&payload);
+        self.guarded(|w| w.append_payload(&payload))
+    }
+
+    fn append_payload(&mut self, payload: &[u8]) -> Result<(), StorageError> {
+        let crc = crate::storage::crc32(payload);
         self.writer
             .write_all(&(payload.len() as u32).to_le_bytes())?;
         self.writer.write_all(&crc.to_le_bytes())?;
-        self.writer.write_all(&payload)?;
+        self.writer.write_all(payload)?;
         self.bytes += 8 + payload.len() as u64;
         self.records += 1;
         self.dirty = true;
         match self.policy {
-            SyncPolicy::PerOp => self.sync()?,
+            SyncPolicy::PerOp => self.sync_inner()?,
             SyncPolicy::Group { window_ms } => {
                 if self.last_sync.elapsed() >= Duration::from_millis(window_ms) {
-                    self.sync()?;
+                    self.sync_inner()?;
                 }
             }
             SyncPolicy::None => {
@@ -184,6 +223,10 @@ impl Wal {
     /// Forces an fsync (closing the group window; graceful shutdown and
     /// checkpoint call this). Cheap if already clean.
     pub fn sync(&mut self) -> Result<(), StorageError> {
+        self.guarded(Self::sync_inner)
+    }
+
+    fn sync_inner(&mut self) -> Result<(), StorageError> {
         self.writer.flush()?;
         if self.dirty {
             self.writer.get_ref().sync_data()?;
@@ -220,10 +263,7 @@ impl Wal {
     /// group commit rests on it.
     pub fn commit(&mut self) -> Result<(), StorageError> {
         match self.policy {
-            SyncPolicy::None => {
-                self.writer.flush()?;
-                Ok(())
-            }
+            SyncPolicy::None => self.guarded(|w| Ok(w.writer.flush()?)),
             _ => self.sync(),
         }
     }

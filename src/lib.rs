@@ -1,4 +1,6 @@
 #![deny(unsafe_code)]
+// A style lint added in newer toolchains; `unknown_lints` keeps older ones quiet.
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 //! A vector search engine written from scratch.
 //!
 //! The module boundaries are deliberately kept independent of the indexes:

@@ -84,6 +84,10 @@ fn default_k() -> usize {
     10
 }
 
+/// Largest `k` accepted over HTTP. An unbounded `k` lets a single request pull
+/// the whole index into one response.
+const MAX_HTTP_K: usize = 10_000;
+
 #[derive(serde::Serialize)]
 struct SearchHit {
     id: u64,
@@ -94,6 +98,7 @@ fn index_error_response(e: IndexError) -> (StatusCode, Json<serde_json::Value>) 
     let code = match e {
         IndexError::NotFound(_) => StatusCode::NOT_FOUND,
         IndexError::DuplicateId(_) => StatusCode::CONFLICT,
+        IndexError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::BAD_REQUEST,
     };
     (code, Json(serde_json::json!({ "error": e.to_string() })))
@@ -155,7 +160,19 @@ async fn delete_vector(
     }
 }
 
-async fn search(State(app): State<AppState>, Json(req): Json<SearchReq>) -> Json<Vec<SearchHit>> {
+async fn search(
+    State(app): State<AppState>,
+    Json(req): Json<SearchReq>,
+) -> Result<Json<Vec<SearchHit>>, (StatusCode, Json<serde_json::Value>)> {
+    app.index
+        .validate_query(&req.vector)
+        .map_err(index_error_response)?;
+    if req.k > MAX_HTTP_K {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("k must be at most {MAX_HTTP_K}") })),
+        ));
+    }
     // Search is CPU work: run it on the blocking pool so the tokio workers do
     // not stall.
     let index = app.index.clone();
@@ -170,8 +187,14 @@ async fn search(State(app): State<AppState>, Json(req): Json<SearchReq>) -> Json
             .collect::<Vec<_>>()
     })
     .await
-    .unwrap_or_default();
-    Json(hits)
+    // A panic in the search must not look like "200, no results".
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "search failed" })),
+        )
+    })?;
+    Ok(Json(hits))
 }
 
 async fn checkpoint(
@@ -214,6 +237,26 @@ async fn stats(State(app): State<AppState>) -> Json<serde_json::Value> {
         "wal_policy": app.index.wal_policy_label(),
         "wal_replay_applied": app.index.replay_report().applied,
     }))
+}
+
+/// Commits the WAL once for the whole batch, then answers every pending write.
+fn commit_and_reply(
+    index: &SegmentedIndex,
+    pending: &mut Vec<oneshot::Sender<Result<(), IndexError>>>,
+    results: &mut Vec<Result<(), IndexError>>,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let commit = index.commit_wal();
+    for (tx, r) in pending.drain(..).zip(results.drain(..)) {
+        // If the commit fails the write is not durable: the client must not see
+        // this as a 200. A write that failed on its own keeps its own error.
+        let _ = tx.send(match (&commit, r) {
+            (Err(e), Ok(())) => Err(e.clone()),
+            (_, r) => r,
+        });
+    }
 }
 
 #[tokio::main]
@@ -305,25 +348,12 @@ async fn main() {
                         WriteCmd::Checkpoint { reply } => {
                             // A checkpoint provides its own durability; commit
                             // the pending writes first so the ordering holds.
-                            let _ = index.commit_wal();
-                            for (tx, r) in pending.drain(..).zip(results.drain(..)) {
-                                let _ = tx.send(r);
-                            }
+                            commit_and_reply(&index, &mut pending, &mut results);
                             let _ = reply.send(index.checkpoint().map_err(|e| e.to_string()));
                         }
                     }
                 }
-                if !pending.is_empty() {
-                    let commit = index.commit_wal();
-                    for (tx, r) in pending.drain(..).zip(results.drain(..)) {
-                        // If the commit fails the write is not durable: the
-                        // client must not see this as a 200.
-                        let _ = tx.send(match (&commit, r) {
-                            (Err(e), _) => Err(IndexError::Storage(e.to_string())),
-                            (Ok(()), r) => r,
-                        });
-                    }
-                }
+                commit_and_reply(&index, &mut pending, &mut results);
             }
             // The channel closed (graceful shutdown): make the remainder durable.
             let _ = index.flush_wal();

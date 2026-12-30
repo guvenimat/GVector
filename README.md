@@ -4,6 +4,11 @@ A vector search engine written **from scratch** in Rust: HNSW graph, segment
 model, WAL-based persistence, metadata filtering, and a measurement-driven
 query planner.
 
+**Status: v0.1.1.** Feature-complete for its scope; see
+[CHANGELOG](CHANGELOG.md). v0.1.1 fixes six defects in the delete, update,
+locking and failure paths, including wrong results and data loss — if you have
+v0.1.0, upgrade. The on-disk format is unchanged.
+
 ## What it is / what it isn't
 
 **This is a learning project and a pre-production prototype.** No off-the-shelf
@@ -22,6 +27,11 @@ Rust (via the `wide` crate).
 
 Measurement machine: 8 cores, Windows 11. Every number lives in
 `BENCHMARKS.md` together with the conditions and date it was taken under.
+
+Two things to know before relying on them: they were taken on v0.1.0 (a 100K
+before/after comparison showed no difference beyond noise without deletions, but
+the 1M run was not repeated), and with 125K-record segments, whereas the bundled
+HTTP server seals at 10K — so expect different numbers from the server.
 
 | measurement | value |
 |---|---|
@@ -43,7 +53,9 @@ cell).
 **Segment model.** Writes land in an in-memory brute-force buffer. Once the
 buffer reaches its threshold it is *sealed*: its contents become an
 independent, immutable HNSW segment. A search walks every segment plus the
-buffer and merges the results. Deletion uses segment-local tombstones.
+buffer and merges the results. Deletion uses segment-local tombstones: a deleted
+node still serves as a bridge during graph traversal but never takes a result
+slot.
 
 **Single writer + background builds.** There is exactly one writer on the write
 path (an mpsc channel feeding a single writer task in the server). The
@@ -92,6 +104,9 @@ cargo build --release
 cargo test --release
 ```
 
+132 tests: unit and property tests, a crash-recovery matrix that cuts the WAL at
+arbitrary points, and regression tests for every defect fixed in v0.1.1.
+
 ### Running the measurements
 
 Quickest start — parameter sweep (runs without the dataset):
@@ -118,15 +133,50 @@ Other modes (`report -- <mode> <n> <queries>`):
 ### HTTP server
 
 ```bash
-cargo run --release --bin server
+cargo run --release --bin server -- [port] [dim] [data-dir] [sync]
 ```
 
-Endpoints: `POST /vectors`, `DELETE /vectors/:id`, `POST /search`,
-`POST /checkpoint`, `GET /stats`.
+Defaults: port 7700, dimension 128, sync `group:20` (`none` and `per_op` are the
+alternatives). **Without a `data-dir` everything lives in memory only.** It
+listens on 127.0.0.1.
+
+| endpoint | what it does |
+|---|---|
+| `POST /vectors` | insert; an existing id is a 409 (to update: delete, then insert) |
+| `DELETE /vectors/:id` | delete |
+| `POST /search` | top-k, optionally filtered |
+| `POST /checkpoint` | seal, snapshot, rotate the WAL |
+| `GET /stats` | record, segment, WAL and checkpoint information |
+
+A complete round trip with 4-dimensional vectors:
+
+```bash
+cargo run --release --bin server -- 7700 4 ./data/demo
+```
+
+```bash
+curl -X POST localhost:7700/vectors -H "content-type: application/json" \
+  -d '{"id": 1, "vector": [1, 0, 0, 0], "metadata": {"lang": "en", "year": 2024}}'
+
+curl -X POST localhost:7700/search -H "content-type: application/json" \
+  -d '{"vector": [1, 0, 0, 0], "k": 5, "filter": {"must": [
+        {"op": "eq", "key": "lang", "value": "en"},
+        {"op": "range", "key": "year", "min": 2020, "max": 2025}]}}'
+# [{"id":1,"distance":0.0}]
+```
+
+`distance` is **squared** L2. Invalid input (wrong dimension, NaN/infinity, `k`
+above 10,000) is a 400. A write that could not be made durable is a 500, which
+means "unknown", not "not written".
+
+**Current server limits:** the metric is fixed to L2 and the segment size to 10K
+(the library supports L2, dot and cosine). For cosine similarity, normalize your
+vectors before sending them; the L2 ranking is then identical. There is no
+automatic checkpoint: the WAL grows until you call `POST /checkpoint`.
 
 ## Documentation
 
-- **`DECISIONS.md`** — 69 numbered decisions, each with its rationale.
+- **`DECISIONS.md`** — 75 numbered decisions, each with its rationale.
   Rejected ideas and deferrals are here too.
 - **`BENCHMARKS.md`** — every measurement, with its conditions and date.
 - **`NOT-DONE.md`** — what was not done, unmet thresholds, and known limits.

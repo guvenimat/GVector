@@ -1,5 +1,38 @@
 # Benchmark Records
 
+## v0.1.1 — before/after comparison — 2026-12-30
+
+**A different machine from every other section** (a 2-core Linux cloud VM, noisy);
+only the v0.1.0/v0.1.1 comparison is meaningful, not the absolute numbers. The two
+builds were run alternately.
+
+| SIFT 100K, no deletions | v0.1.0 | v0.1.1 |
+|---|---|---|
+| recall@10 (`concurrent`) | 0.9995 | 0.9995 |
+| 1 reader (two runs) | 471 / 459 QPS | 487 / 504 QPS |
+| 8 readers (two runs) | 1385 / 893 QPS | 1137 / 1108 QPS |
+
+`rangefilter` (50K): the same arm as the oracle in 13/13 cells in both builds;
+recall ≥ 0.996 (v0.1.0) and ≥ 0.999 (v0.1.1). No latency difference beyond noise.
+
+Uniformly spread deletions, SIFT 40K, 4 segments, 300 queries, second run of two:
+
+| deleted | recall v0.1.0 | recall v0.1.1 | p50 v0.1.0 | p50 v0.1.1 |
+|---|---|---|---|---|
+| 0% | 0.998 | 0.998 | 337 µs | 336 µs |
+| 1% | 0.998 | 0.998 | 363 µs | 384 µs |
+| 20% | 0.998 | 0.999 | 363 µs | 457 µs |
+| 50% | 0.994 | 0.999 | 354 µs | 606 µs |
+
+Uniform deletion hides the defect. Deleting the records NEAREST to the query
+(5,000 × 16d random, one segment, k=10) shows it:
+
+| nearest deleted | results v0.1.0 | results v0.1.1 |
+|---|---|---|
+| 10 | 10 | 10 |
+| 20 | **0** | 10 |
+| 200 | **0** | 10 |
+
 ## Phase 9c — metadata memory compaction (RESULTS) — 2026-08-19
 
 ### 9c-0: validating the estimate against RSS

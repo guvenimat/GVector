@@ -1,4 +1,4 @@
-# Handoff note — project CLOSED (v0.1.0, 2026-08-19)
+# Handoff note — project CLOSED (v0.1.1, 2026-12-30)
 
 This file carries the **context** that must not be lost when a session ends.
 Rationale lives in `DECISIONS.md`, measurements in `BENCHMARKS.md`, what was
@@ -20,6 +20,9 @@ picked from the backlog below.
 | 9d | deferred |
 | 10 | done — README, NOT-DONE, METHODOLOGY, CHANGELOG, v0.1.0 |
 
+v0.1.1 is a correctness release: a review after closing found six defects in the
+delete/update, locking and failure paths (#70–#75). No features were added.
+
 ## Backlog (with revisit conditions)
 
 | item | revisit condition |
@@ -39,7 +42,7 @@ sealing/merging · HTTP 200 = the durability the policy promises (#36, default
 group:20) · seed=42 · 1M recall at ef=100 ≥ 0.99 · arm agreement 100% ·
 `search_shared` shortcut when the filter is empty or equivalent-to-empty ·
 `#![deny(unsafe_code)]` · clippy clean + rustfmt + all tests green (currently
-**118 unit + 6 crash**).
+**120 unit + 6 crash + 6 regression**).
 
 ## The pre-registration rule
 
@@ -70,7 +73,8 @@ The long form is in `METHODOLOGY.md`. Short list:
 8. **Rust locking pitfalls** (#54): never take two locks in one expression
    (temporaries live to the end of the statement); a `while let` scrutinee
    lives for the whole **body** (use `let ... else`). Lock order:
-   **segments → sealing → buffer**. The symptom of a deadlock is a hang — CI
+   **segments → buffer → sealing → tombstones** (#71, supersedes #54). READ
+   order is the opposite concern: buffer → sealing → segments. The symptom of a deadlock is a hang — CI
    has timeouts for that reason (#55).
 
 ## Re-runnable measurements
